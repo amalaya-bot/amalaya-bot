@@ -23,7 +23,11 @@ POSTS_PER_RUN = 15       # máximo por ejecución
 HOURS_LIMIT = int(os.environ.get("HOURS_LIMIT", "18"))  # corre cada 6 h; 18 h cubre retrasos de GitHub
 CANDIDATE_BUFFER = 35    # candidatos a recolectar antes de filtrar
 SEEN_MAX = 2000          # URLs recordadas en state.json
-HEADERS = {"User-Agent": "Mozilla/5.0 (compatible; AmalayaBot/2.0; +https://amalaya.com.co)"}
+HEADERS = {
+    "User-Agent": "Mozilla/5.0 (compatible; AmalayaBot/2.0; +https://amalaya.com.co)",
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    "Accept-Language": "es-CO,es;q=0.9",
+}
 KEYWORD = "vallenat"     # filtro cuando se usa el feed general de un sitio
 SCRAPE_LIMIT = 12        # enlaces a revisar por sección cuando la fuente no tiene RSS
 COLOMBIA_TZ = timezone(timedelta(hours=-5))
@@ -304,9 +308,21 @@ def article_title(soup):
     h1 = soup.find("h1")
     return h1.get_text(strip=True) if h1 else ""
 
+def http_get(url, timeout=20):
+    """GET con un reintento si el sitio pide esperar (429/503), respetando Retry-After."""
+    r = requests.get(url, headers=HEADERS, timeout=timeout)
+    if r.status_code in (429, 503):
+        try:
+            wait = min(int(r.headers.get("Retry-After", "10")), 30)
+        except ValueError:
+            wait = 10
+        time.sleep(wait)
+        r = requests.get(url, headers=HEADERS, timeout=timeout)
+    return r
+
 def section_links(page):
     """Enlaces a artículos que aparecen en la página de la sección, en orden."""
-    r = requests.get(page, headers=HEADERS, timeout=20)
+    r = http_get(page)
     if r.status_code != 200:
         print(f"[AVISO] {page} respondió {r.status_code}")
         return []
@@ -334,7 +350,7 @@ def scrape_source(page, seen, mark_seen, now):
     out, old, undated, off_topic = [], 0, 0, 0
     for link in links:
         try:
-            r = requests.get(link, headers=HEADERS, timeout=20)
+            r = http_get(link)
             if r.status_code != 200:
                 continue
             soup = BeautifulSoup(r.text, "html.parser")
