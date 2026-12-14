@@ -3,9 +3,10 @@ import sys
 import json
 import time
 import calendar
+import re
 import requests
 import feedparser
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from bs4 import BeautifulSoup
 from urllib.parse import urljoin, urlparse
 
@@ -24,6 +25,8 @@ CANDIDATE_BUFFER = 35    # candidatos a recolectar antes de filtrar
 SEEN_MAX = 2000          # URLs recordadas en state.json
 HEADERS = {"User-Agent": "Mozilla/5.0 (compatible; AmalayaBot/2.0; +https://amalaya.com.co)"}
 KEYWORD = "vallenat"     # filtro cuando se usa el feed general de un sitio
+SCRAPE_LIMIT = 12        # enlaces a revisar por sección cuando la fuente no tiene RSS
+COLOMBIA_TZ = timezone(timedelta(hours=-5))
 
 ALLOWED_CATS = ["historia", "lanzamientos", "videos", "artistas", "festivales", "podcasts", "cronicas"]
 ALLOWED_CATS_STR = ", ".join(ALLOWED_CATS)
@@ -251,6 +254,112 @@ def entry_matches_keyword(entry):
     ]).lower()
     return KEYWORD in blob
 
+# ── Fuentes sin RSS: leer la página de la sección ────────────────────────────
+DATE_META_KEYS = [
+    ("property", "article:published_time"),
+    ("property", "og:article:published_time"),
+    ("name", "article:published_time"),
+    ("itemprop", "datePublished"),
+    ("name", "pubdate"),
+    ("name", "publish-date"),
+    ("name", "date"),
+    ("property", "article:modified_time"),
+]
+SKIP_PATH_PARTS = ("/tag/", "/tags/", "/category/", "/categoria/", "/autor/", "/author/",
+                   "/page/", "/wp-content/", "/feed", "/buscar", "/search")
+
+def parse_date(value):
+    if not value:
+        return None
+    value = value.strip().replace("Z", "+00:00")
+    try:
+        dt = datetime.fromisoformat(value)
+    except ValueError:
+        m = re.match(r"(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2})", value)
+        if not m:
+            return None
+        dt = datetime.fromisoformat(f"{m.group(1)}T{m.group(2)}")
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=COLOMBIA_TZ)
+    return dt.timestamp()
+
+def article_timestamp(soup, html):
+    for attr, key in DATE_META_KEYS:
+        tag = soup.find("meta", attrs={attr: key})
+        ts = parse_date(tag.get("content") if tag else None)
+        if ts:
+            return ts
+    m = re.search(r'"datePublished"\s*:\s*"([^"]+)"', html)
+    if m:
+        ts = parse_date(m.group(1))
+        if ts:
+            return ts
+    t = soup.find("time", attrs={"datetime": True})
+    return parse_date(t["datetime"]) if t else None
+
+def article_title(soup):
+    og = soup.find("meta", property="og:title")
+    if og and og.get("content"):
+        return og["content"].strip()
+    h1 = soup.find("h1")
+    return h1.get_text(strip=True) if h1 else ""
+
+def section_links(page):
+    """Enlaces a artículos que aparecen en la página de la sección, en orden."""
+    r = requests.get(page, headers=HEADERS, timeout=20)
+    if r.status_code != 200:
+        print(f"[AVISO] {page} respondió {r.status_code}")
+        return []
+    soup = BeautifulSoup(r.text, "html.parser")
+    base = urlparse(page)
+    links = []
+    for a in soup.find_all("a", href=True):
+        url = urljoin(page, a["href"]).split("#")[0].split("?")[0]
+        p = urlparse(url)
+        if p.netloc != base.netloc or p.path.rstrip("/") == base.path.rstrip("/"):
+            continue
+        if any(part in p.path.lower() for part in SKIP_PATH_PARTS):
+            continue
+        slug = p.path.rstrip("/").rsplit("/", 1)[-1]
+        if len(slug) < 20 or slug.count("-") < 2:
+            continue
+        if url not in links:
+            links.append(url)
+    return links
+
+def scrape_source(page, seen, mark_seen, now):
+    """Devuelve [(ts, entry, soup)] con artículos recientes de una sección sin RSS."""
+    section_path = urlparse(page).path.rstrip("/") + "/"
+    links = [l for l in section_links(page) if l not in seen][:SCRAPE_LIMIT]
+    out, old, undated, off_topic = [], 0, 0, 0
+    for link in links:
+        try:
+            r = requests.get(link, headers=HEADERS, timeout=20)
+            if r.status_code != 200:
+                continue
+            soup = BeautifulSoup(r.text, "html.parser")
+        except Exception:
+            continue
+        ts = article_timestamp(soup, r.text)
+        if ts is None:
+            undated += 1
+            mark_seen(link)
+            continue
+        if now - ts > HOURS_LIMIT * 3600:
+            old += 1
+            mark_seen(link)
+            continue
+        title = article_title(soup)
+        if not urlparse(link).path.startswith(section_path):
+            blob = (title + " " + " ".join(p.get_text() for p in soup.find_all("p"))).lower()
+            if KEYWORD not in blob:
+                off_topic += 1
+                mark_seen(link)
+                continue
+        entry = feedparser.FeedParserDict(link=link, title=title)
+        out.append((ts, entry, soup))
+    return out, len(links), old, undated, off_topic
+
 def save_state(state, seen_list):
     state["seen_urls"] = seen_list[-SEEN_MAX:]
     with open(STATE_PATH, "w") as f:
@@ -289,7 +398,14 @@ def main():
         name = source.get("url") if isinstance(source, dict) else source
         feed, used, use_filter = resolve_source(source)
         if not feed:
-            print(f"[FUENTE SIN FEED] {name}")
+            try:
+                found, checked, old, undated, off = scrape_source(name, seen, mark_seen, now)
+            except Exception as e:
+                print(f"[FUENTE ERROR] {name} - {e}")
+                continue
+            entries.extend(found)
+            print(f"[FUENTE HTML] {name} | {checked} enlaces revisados, {len(found)} nuevas, "
+                  f"{old} viejas, {undated} sin fecha, {off} fuera de tema")
             continue
         fresh = 0
         for entry in feed.entries:
@@ -301,7 +417,7 @@ def main():
                 continue
             if use_filter and not entry_matches_keyword(entry):
                 continue
-            entries.append((ts, entry))
+            entries.append((ts, entry, None))
             fresh += 1
         print(f"[FUENTE OK] {name} -> {used} | {len(feed.entries)} entradas, {fresh} nuevas{' (filtrado)' if use_filter else ''}")
 
@@ -311,15 +427,17 @@ def main():
     # ── FASE 1b: descargar artículos hasta llenar el buffer ───────────────────
     candidates = []
     used_links = set()
-    for _, entry in entries:
+    for _, entry, cached_soup in entries:
         if len(candidates) >= CANDIDATE_BUFFER:
             break
         if entry.link in used_links:
             continue
         used_links.add(entry.link)
         try:
-            r = requests.get(entry.link, headers=HEADERS, timeout=20)
-            soup = BeautifulSoup(r.text, "html.parser")
+            soup = cached_soup
+            if soup is None:
+                r = requests.get(entry.link, headers=HEADERS, timeout=20)
+                soup = BeautifulSoup(r.text, "html.parser")
             text = " ".join([p.get_text() for p in soup.find_all("p")])
 
             img_url = find_image_url(soup, entry)
