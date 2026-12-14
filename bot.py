@@ -1,11 +1,13 @@
 import os
+import sys
 import json
 import time
+import calendar
 import requests
 import feedparser
 from datetime import datetime, timedelta
 from bs4 import BeautifulSoup
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlparse
 
 # =========================
 # CONFIGURACIÓN
@@ -16,10 +18,12 @@ WP_PASSWORD = os.environ.get("WP_PASSWORD", "")
 OPENAI_API_KEY = os.environ.get("OPENAI_API_KEY", "")
 OPENAI_MODEL = os.environ.get("OPENAI_MODEL", "gpt-4o-mini")
 
-POSTS_PER_RUN = 15       # subido de 10 a 15
-HOURS_LIMIT = 36         # subido de 24 a 36 para tener más candidatos
+POSTS_PER_RUN = 15       # máximo por ejecución
+HOURS_LIMIT = int(os.environ.get("HOURS_LIMIT", "18"))  # corre cada 6 h; 18 h cubre retrasos de GitHub
 CANDIDATE_BUFFER = 35    # candidatos a recolectar antes de filtrar
-HEADERS = {"User-Agent": "AmalayaBot/1.9"}
+SEEN_MAX = 2000          # URLs recordadas en state.json
+HEADERS = {"User-Agent": "Mozilla/5.0 (compatible; AmalayaBot/2.0; +https://amalaya.com.co)"}
+KEYWORD = "vallenat"     # filtro cuando se usa el feed general de un sitio
 
 ALLOWED_CATS = ["historia", "lanzamientos", "videos", "artistas", "festivales", "podcasts", "cronicas"]
 ALLOWED_CATS_STR = ", ".join(ALLOWED_CATS)
@@ -31,12 +35,23 @@ STATE_PATH = os.path.join(BOT_DIR, "state.json")
 # =========================
 # FUNCIONES DE APOYO
 # =========================
-def get_jwt_token():
+_jwt_cache = {"token": None, "ts": 0}
+
+def get_jwt_token(force=False):
+    # Reutiliza el token durante 30 min en vez de pedir uno nuevo en cada llamada
+    if not force and _jwt_cache["token"] and time.time() - _jwt_cache["ts"] < 1800:
+        return _jwt_cache["token"]
     url = f"{WP_URL}/wp-json/jwt-auth/v1/token"
     try:
         r = requests.post(url, json={"username": WP_USER, "password": WP_PASSWORD}, timeout=30)
-        return r.json().get("token")
-    except:
+        token = r.json().get("token")
+        if not token:
+            print(f"[ERROR JWT] {r.status_code} - {r.text[:200]}")
+            return None
+        _jwt_cache.update(token=token, ts=time.time())
+        return token
+    except Exception as e:
+        print(f"[ERROR JWT] {e}")
         return None
 
 def wp_headers():
@@ -84,8 +99,12 @@ def upload_media(img_url, title):
             "Content-Type": ctype or "image/jpeg"
         }
         up = requests.post(f"{WP_URL}/wp-json/wp/v2/media", headers=h, data=r.content, timeout=40)
-        return up.json() if up.status_code in [200, 201] else None
-    except:
+        if up.status_code in [200, 201]:
+            return up.json()
+        print(f"[ERROR media] {up.status_code} - {up.text[:200]}")
+        return None
+    except Exception as e:
+        print(f"[ERROR media] {e}")
         return None
 
 def call_openai(prompt):
@@ -100,8 +119,12 @@ def call_openai(prompt):
             },
             timeout=60
         )
+        if res.status_code != 200:
+            print(f"[ERROR OpenAI] {res.status_code} - {res.text[:300]}")
+            return None
         return json.loads(res.json()["choices"][0]["message"]["content"])
-    except:
+    except Exception as e:
+        print(f"[ERROR OpenAI] {e}")
         return None
 
 def p_block(text):
@@ -152,6 +175,87 @@ def build_content(data, media, portada_tag):
 
     return "\n\n".join(blocks)
 
+def entry_timestamp(entry):
+    for key in ("published_parsed", "updated_parsed"):
+        t = entry.get(key)
+        if t:
+            return calendar.timegm(t)  # feedparser entrega UTC
+    return None
+
+def parse_feed(url):
+    try:
+        r = requests.get(url, headers=HEADERS, timeout=20)
+        if r.status_code != 200:
+            return None
+        feed = feedparser.parse(r.content)
+        return feed if feed.entries else None
+    except Exception:
+        return None
+
+def discover_feeds(page_url):
+    """Busca <link rel="alternate" type="application/rss+xml"> en la página."""
+    try:
+        r = requests.get(page_url, headers=HEADERS, timeout=20)
+        soup = BeautifulSoup(r.text, "html.parser")
+        out = []
+        for link in soup.find_all("link", rel="alternate"):
+            t = (link.get("type") or "").lower()
+            if ("rss" in t or "atom" in t) and link.get("href"):
+                href = urljoin(page_url, link["href"])
+                if "comments" not in href:
+                    out.append(href)
+        return out
+    except Exception:
+        return []
+
+def resolve_source(source):
+    """Devuelve (feed, url_usada, filtrar_por_palabra) para una fuente.
+    Una fuente puede ser una URL (str) o {"url": ..., "feed": ..., "filter": bool}."""
+    if isinstance(source, dict):
+        page = source.get("url", "")
+        if source.get("feed"):
+            feed = parse_feed(source["feed"])
+            return feed, source["feed"], bool(source.get("filter", False))
+    else:
+        page = source
+
+    # 1) Feed propio de la sección (WordPress: <url>/feed/)
+    cand = urljoin(page if page.endswith("/") else page + "/", "feed/")
+    feed = parse_feed(cand)
+    if feed:
+        return feed, cand, False
+
+    # 2) Feeds anunciados en la propia página
+    for href in discover_feeds(page):
+        feed = parse_feed(href)
+        if feed:
+            root = f"{urlparse(page).scheme}://{urlparse(page).netloc}"
+            is_general = href.rstrip("/") in (root + "/feed", root + "/rss", root + "/feed/rss")
+            return feed, href, is_general or "vallenat" not in href.lower()
+
+    # 3) Feed general del dominio, filtrado por palabra clave
+    root = f"{urlparse(page).scheme}://{urlparse(page).netloc}"
+    for path in ("/feed/", "/rss", "/rss.xml", "/feed.xml"):
+        feed = parse_feed(root + path)
+        if feed:
+            return feed, root + path, True
+
+    return None, None, False
+
+def entry_matches_keyword(entry):
+    blob = " ".join([
+        entry.get("title", ""),
+        entry.get("summary", ""),
+        entry.get("link", ""),
+        " ".join(t.get("term", "") for t in entry.get("tags", []) or []),
+    ]).lower()
+    return KEYWORD in blob
+
+def save_state(state, seen_list):
+    state["seen_urls"] = seen_list[-SEEN_MAX:]
+    with open(STATE_PATH, "w") as f:
+        json.dump(state, f, indent=2, ensure_ascii=False)
+
 # =========================
 # PROCESO PRINCIPAL
 # =========================
@@ -165,53 +269,78 @@ def main():
     if os.path.exists(STATE_PATH):
         with open(STATE_PATH, "r") as f:
             state = json.load(f)
-    seen = set(state["seen_urls"])
+    # Lista ordenada (la más vieja primero) + set para búsquedas rápidas
+    seen_list = list(dict.fromkeys(state.get("seen_urls", [])))
+    seen = set(seen_list)
 
-    # ── FASE 1: recolectar candidatos ─────────────────────────────────────────
+    def mark_seen(url):
+        if url not in seen:
+            seen.add(url)
+            seen_list.append(url)
+
+    if not get_jwt_token():
+        print("[FATAL] No se pudo obtener el token de WordPress. Revisa WP_URL / WP_USER / WP_PASSWORD.")
+        sys.exit(1)
+
+    # ── FASE 1a: leer todos los feeds (barato) ────────────────────────────────
+    now = time.time()
+    entries = []
+    for source in sources.get("sites", []):
+        name = source.get("url") if isinstance(source, dict) else source
+        feed, used, use_filter = resolve_source(source)
+        if not feed:
+            print(f"[FUENTE SIN FEED] {name}")
+            continue
+        fresh = 0
+        for entry in feed.entries:
+            link = entry.get("link")
+            ts = entry_timestamp(entry)
+            if not link or link in seen or ts is None:
+                continue
+            if now - ts > HOURS_LIMIT * 3600:
+                continue
+            if use_filter and not entry_matches_keyword(entry):
+                continue
+            entries.append((ts, entry))
+            fresh += 1
+        print(f"[FUENTE OK] {name} -> {used} | {len(feed.entries)} entradas, {fresh} nuevas{' (filtrado)' if use_filter else ''}")
+
+    # Más recientes primero, y sin repetir enlaces entre fuentes
+    entries.sort(key=lambda x: x[0], reverse=True)
+
+    # ── FASE 1b: descargar artículos hasta llenar el buffer ───────────────────
     candidates = []
-
-    for site in sources.get("sites", []):
+    used_links = set()
+    for _, entry in entries:
         if len(candidates) >= CANDIDATE_BUFFER:
             break
-        feed = feedparser.parse(urljoin(site, "feed/"))
+        if entry.link in used_links:
+            continue
+        used_links.add(entry.link)
+        try:
+            r = requests.get(entry.link, headers=HEADERS, timeout=20)
+            soup = BeautifulSoup(r.text, "html.parser")
+            text = " ".join([p.get_text() for p in soup.find_all("p")])
 
-        for entry in feed.entries:
-            if len(candidates) >= CANDIDATE_BUFFER:
-                break
-            if entry.link in seen:
+            img_url = find_image_url(soup, entry)
+            if not img_url:
+                print(f"[SKIP sin imagen] {entry.link}")
+                mark_seen(entry.link)
                 continue
-            if not hasattr(entry, "published_parsed") or entry.published_parsed is None:
-                continue
 
-            pub_date = datetime.fromtimestamp(time.mktime(entry.published_parsed))
-            if datetime.now() - pub_date > timedelta(hours=HOURS_LIMIT):
-                continue
-
-            try:
-                r = requests.get(entry.link, headers=HEADERS, timeout=20)
-                soup = BeautifulSoup(r.text, "html.parser")
-                text = " ".join([p.get_text() for p in soup.find_all("p")])
-
-                img_url = find_image_url(soup, entry)
-
-                if not img_url:
-                    print(f"[SKIP sin imagen] {entry.link}")
-                    seen.add(entry.link)
-                    continue
-
-                candidates.append({
-                    "url": entry.link,
-                    "text": text[:6000],
-                    "img_url": img_url,
-                })
-            except:
-                continue
+            candidates.append({
+                "url": entry.link,
+                "title": entry.get("title", ""),
+                "text": text[:6000],
+                "img_url": img_url,
+            })
+        except Exception as e:
+            print(f"[SKIP error descarga] {entry.link} - {e}")
+            continue
 
     if not candidates:
         print("[INFO] No hay candidatos nuevos para este run.")
-        state["seen_urls"] = list(seen)[-1000:]
-        with open(STATE_PATH, "w") as f:
-            json.dump(state, f, indent=2)
+        save_state(state, seen_list)
         return
 
     print(f"[INFO] {len(candidates)} candidatos encontrados")
@@ -223,21 +352,23 @@ Tienes {len(candidates)} noticias candidatas. Tu tarea es:
 2. Ordenar las noticias únicas de mayor a menor relevancia periodística para la portada.
 
 Noticias:
-{json.dumps([{"index": i, "texto": c["text"][:400]} for i, c in enumerate(candidates)], ensure_ascii=False)}
+{json.dumps([{"index": i, "titulo": c["title"], "texto": c["text"][:400]} for i, c in enumerate(candidates)], ensure_ascii=False)}
 
 Devuelve SOLO un JSON con:
 - "ranking": lista de índices únicos ordenados de mayor a menor relevancia. Si dos noticias son del mismo tema, incluye solo el índice de la mejor y omite el otro."""
 
     ranking_data = call_openai(ranking_prompt)
-    if ranking_data and "ranking" in ranking_data:
+    if ranking_data and isinstance(ranking_data.get("ranking"), list):
         ordered_indices = ranking_data["ranking"]
     else:
+        print("[AVISO] El ranking falló; se usa el orden por fecha.")
         ordered_indices = list(range(len(candidates)))
 
-    ordered_indices = [i for i in ordered_indices if 0 <= i < len(candidates)]
+    ordered_indices = [i for i in ordered_indices if isinstance(i, int) and 0 <= i < len(candidates)]
 
     # ── FASE 3: redactar y publicar ───────────────────────────────────────────
     count = 0
+    failures = 0
     portada_rank = 0
 
     for idx in ordered_indices:
@@ -271,13 +402,15 @@ Devuelve SOLO un JSON con estos campos exactos (sin campos extra):
 
         data = call_openai(article_prompt)
         if not data:
+            print(f"[SKIP redacción falló] {c['url']}")
+            failures += 1
             continue
 
         try:
             media = upload_media(c["img_url"], data.get("title", ""))
             if not media or not media.get("id") or not media.get("source_url"):
                 print(f"[SKIP imagen no subió] {c['url']}")
-                seen.add(c["url"])
+                mark_seen(c["url"])
                 continue
 
             content = build_content(data, media, portada_tag)
@@ -300,21 +433,27 @@ Devuelve SOLO un JSON con estos campos exactos (sin campos extra):
                 portada_rank += 1
                 label = f"[{portada_tag.upper()}]" if portada_tag else "[noticia]"
                 print(f"{label} {data.get('title')} → {data.get('category')} | tags: {data.get('tags')}")
-                seen.add(c["url"])
+                mark_seen(c["url"])
                 count += 1
             else:
                 print(f"[ERROR WP] {res_wp.status_code} - {res_wp.text[:200]}")
+                failures += 1
 
         except Exception as e:
             print(f"[ERROR] {e}")
+            failures += 1
             continue
 
     # ── Guardar estado ─────────────────────────────────────────────────────────
-    state["seen_urls"] = list(seen)[-1000:]
-    with open(STATE_PATH, "w") as f:
-        json.dump(state, f, indent=2)
+    save_state(state, seen_list)
 
-    print(f"[FIN] {count} posts publicados en este run.")
+    print(f"[FIN] {count} posts publicados en este run ({failures} fallos).")
+
+    # Si había material y no salió nada, marcar la ejecución como fallida
+    # para que GitHub envíe el aviso por correo.
+    if count == 0 and failures > 0:
+        print("[FATAL] Había candidatos pero no se publicó ninguno. Revisa los errores de arriba.")
+        sys.exit(1)
 
 if __name__ == "__main__":
     main()

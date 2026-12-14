@@ -2,11 +2,18 @@ name: Amalaya Bot Daily
 
 on:
   schedule:
-    - cron: "0 12 * * *"  # 7:00 AM Colombia (UTC-5) = 12:00 UTC
+    # Cada 6 horas: 1, 7, 13 y 19 h de Colombia (UTC-5). GitHub suele retrasar
+    # los cron, por eso el bot mira las últimas 18 h y evita repetidos con state.json.
+    - cron: "0 0,6,12,18 * * *"
   workflow_dispatch:
 
 permissions:
   contents: write
+
+# Evita que dos ejecuciones se pisen al guardar state.json
+concurrency:
+  group: amalaya-bot
+  cancel-in-progress: false
 
 jobs:
   run-bot:
@@ -36,9 +43,11 @@ jobs:
           python bot.py
 
       - name: Keep repo alive
+        if: always()
         run: |
           git config user.email "bot@amalaya.com.co"
           git config user.name "AmalayaBot"
           git add state.json || true
           git diff --cached --quiet || git commit -m "chore: state update [skip ci]"
+          git pull --rebase origin main || true
           git push || true
