@@ -23,6 +23,7 @@ POSTS_PER_RUN = 15       # máximo por ejecución
 HOURS_LIMIT = int(os.environ.get("HOURS_LIMIT", "18"))  # corre cada 6 h; 18 h cubre retrasos de GitHub
 CANDIDATE_BUFFER = 35    # candidatos a recolectar antes de filtrar
 SEEN_MAX = 2000          # URLs recordadas en state.json
+RECENT_DAYS = 4          # días de titulares publicados que se usan para no repetir temas
 HEADERS = {
     "User-Agent": "Mozilla/5.0 (compatible; AmalayaBot/2.0; +https://amalaya.com.co)",
     "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
@@ -376,6 +377,25 @@ def scrape_source(page, seen, mark_seen, now):
         out.append((ts, entry, soup))
     return out, len(links), old, undated, off_topic
 
+def wp_recent_titles(days):
+    """Titulares publicados o en borrador en WordPress en los últimos días."""
+    after = (datetime.now(timezone.utc) - timedelta(days=days)).strftime("%Y-%m-%dT%H:%M:%S")
+    try:
+        r = requests.get(
+            f"{WP_URL}/wp-json/wp/v2/posts",
+            headers={"Authorization": f"Bearer {get_jwt_token()}"},
+            params={"per_page": 100, "after": after, "status": "publish,draft,future,pending",
+                    "_fields": "title"},
+            timeout=30,
+        )
+        if r.status_code != 200:
+            print(f"[AVISO] No se pudieron leer los posts recientes de WP: {r.status_code}")
+            return []
+        return [BeautifulSoup(p["title"]["rendered"], "html.parser").get_text() for p in r.json()]
+    except Exception as e:
+        print(f"[AVISO] No se pudieron leer los posts recientes de WP: {e}")
+        return []
+
 def save_state(state, seen_list):
     state["seen_urls"] = seen_list[-SEEN_MAX:]
     with open(STATE_PATH, "w") as f:
@@ -480,20 +500,34 @@ def main():
     print(f"[INFO] {len(candidates)} candidatos encontrados")
 
     # ── FASE 2: ranking + deduplicación ───────────────────────────────────────
+    cutoff = time.time() - RECENT_DAYS * 86400
+    recent = [r for r in state.get("recent_posts", []) if r.get("ts", 0) >= cutoff]
+    recent_titles = list(dict.fromkeys(wp_recent_titles(RECENT_DAYS) + [r["title"] for r in recent]))
+    print(f"[INFO] {len(recent_titles)} titulares recientes para evitar repetidos")
+
     ranking_prompt = f"""Eres editor de Amalaya.com.co, sitio de cultura vallenata colombiana.
 Tienes {len(candidates)} noticias candidatas. Tu tarea es:
-1. Identificar noticias que cubran el MISMO tema o hecho (aunque vengan de distintos sitios) y quedarte solo con la mejor de cada grupo.
-2. Ordenar las noticias únicas de mayor a menor relevancia periodística para la portada.
+1. Descartar las candidatas que cuenten el MISMO hecho que alguna noticia ya publicada (lista de abajo), aunque tengan otro titular o vengan de otro sitio.
+2. Identificar candidatas que cubran el MISMO tema o hecho entre sí y quedarte solo con la mejor de cada grupo.
+3. Ordenar las noticias únicas de mayor a menor relevancia periodística para la portada.
 
-Noticias:
+Ya publicadas en los últimos {RECENT_DAYS} días:
+{json.dumps(recent_titles, ensure_ascii=False)}
+
+Noticias candidatas:
 {json.dumps([{"index": i, "titulo": c["title"], "texto": c["text"][:400]} for i, c in enumerate(candidates)], ensure_ascii=False)}
 
 Devuelve SOLO un JSON con:
-- "ranking": lista de índices únicos ordenados de mayor a menor relevancia. Si dos noticias son del mismo tema, incluye solo el índice de la mejor y omite el otro."""
+- "ranking": lista de índices únicos ordenados de mayor a menor relevancia. Omite los índices repetidos o ya publicados."""
 
     ranking_data = call_openai(ranking_prompt)
     if ranking_data and isinstance(ranking_data.get("ranking"), list):
         ordered_indices = ranking_data["ranking"]
+        # Las descartadas como repetidas no vuelven a evaluarse
+        for i, c in enumerate(candidates):
+            if i not in ordered_indices:
+                print(f"[SKIP repetida] {c['title'] or c['url']}")
+                mark_seen(c["url"])
     else:
         print("[AVISO] El ranking falló; se usa el orden por fecha.")
         ordered_indices = list(range(len(candidates)))
@@ -568,6 +602,7 @@ Devuelve SOLO un JSON con estos campos exactos (sin campos extra):
                 label = f"[{portada_tag.upper()}]" if portada_tag else "[noticia]"
                 print(f"{label} {data.get('title')} → {data.get('category')} | tags: {data.get('tags')}")
                 mark_seen(c["url"])
+                recent.append({"title": data.get("title", ""), "ts": time.time()})
                 count += 1
             else:
                 print(f"[ERROR WP] {res_wp.status_code} - {res_wp.text[:200]}")
@@ -579,6 +614,7 @@ Devuelve SOLO un JSON con estos campos exactos (sin campos extra):
             continue
 
     # ── Guardar estado ─────────────────────────────────────────────────────────
+    state["recent_posts"] = recent
     save_state(state, seen_list)
 
     print(f"[FIN] {count} posts publicados en este run ({failures} fallos).")
