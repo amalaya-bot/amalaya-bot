@@ -2,9 +2,10 @@ name: Amalaya Bot Daily
 
 on:
   schedule:
-    # Cada 6 horas: 1, 7, 13 y 19 h de Colombia (UTC-5). GitHub suele retrasar
-    # los cron, por eso el bot mira las últimas 18 h y evita repetidos con state.json.
-    - cron: "0 0,6,12,18 * * *"
+    # Cada 3 horas, en el minuto 17: GitHub descarta muchas ejecuciones
+    # programadas a la hora en punto. Si alguna se pierde, la siguiente cubre
+    # el hueco (ventana de 18 h) y state.json evita repetidos.
+    - cron: "17 */3 * * *"
   workflow_dispatch:
 
 permissions:
